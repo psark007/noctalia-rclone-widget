@@ -121,7 +121,7 @@ local function render(data)
     barWidget.setGlyphColor(color)
     barWidget.setColor((running > 0 or mounted > 0) and color or "")
     barWidget.setText(table.concat(counts, " "))
-    if #lines == 0 then table.insert(lines, "No rclone mounts, tasks, or Bisync pairs configured.") end
+    if #lines == 0 then table.insert(lines, "No rclone mounts or tasks configured.") end
     barWidget.setTooltip(table.concat(lines, "\n") .. string.format("\n\n%d of %d mounts · %d of %d jobs running", mounted, totalMounts, running, totalTasks))
 end
 

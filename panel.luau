@@ -9,6 +9,7 @@ end
 local busy = false
 local mounts, tasks, bisyncs = {}, {}, {}
 local activeTab = "mounts"
+local returnTab = "mounts"
 local notice = ""
 local pending = nil
 local loggingEnabled = false
@@ -212,17 +213,13 @@ local function beginForm(kind, item)
     if kind == "mount" then
         form = { kind = kind, id = item and item.id, label = item and item.label or "",
             remote = item and item.remote or "", path = item and item.path or "" }
-    elseif kind == "task" then
-        local schedule = item and item.schedule or nil
-        form = { kind = kind, id = item and item.id, name = item and item.name or "",
-            action = item and item.action or "copy", direction = item and item.direction or "upload",
-            source = item and item.source or "", destinations = table.concat(item and item.destinationsList or {}, "\n"),
-            scheduleFrequency = schedule and schedule.frequency or "off",
-            scheduleTime = schedule and schedule.time or "09:00",
-            scheduleWeekday = schedule and schedule.weekday or "monday" }
     else
+        local transferType = kind == "bisync" and "bisync" or item and item.action or "copy"
         local schedule = item and item.schedule or nil
-        form = { kind = kind, id = item and item.id, name = item and item.name or "",
+        form = { kind = "task", transferType = transferType, id = item and item.id, name = item and item.name or "",
+            action = transferType == "sync" and "sync" or "copy",
+            direction = item and item.direction or "upload",
+            source = item and item.source or "", destinations = table.concat(item and item.destinationsList or {}, "\n"),
             path1 = item and item.path1 or "", path2 = item and item.path2 or "",
             resyncMode = item and item.resyncMode or "path1",
             scheduleFrequency = schedule and schedule.frequency or "off",
@@ -252,18 +249,21 @@ function saveForm()
         operation = "save-mount"
         payload = { id = form.id, label = form.label, remote = form.remote, path = form.path }
     elseif form.kind == "task" then
-        operation = "save-task"
-        local destinations = {}
-        for line in string.gmatch((form.destinations or "") .. "\n", "([^\n]*)\n") do
-            local trimmed = string.gsub(line, "^%s*(.-)%s*$", "%1")
-            if trimmed ~= "" then table.insert(destinations, trimmed) end
+        if form.transferType == "bisync" then
+            operation = "save-bisync"
+            payload = { id = form.id, name = form.name, path1 = form.path1, path2 = form.path2,
+                resyncMode = form.resyncMode, schedule = scheduleForForm() }
+        else
+            operation = "save-task"
+            local destinations = {}
+            for line in string.gmatch((form.destinations or "") .. "\n", "([^\n]*)\n") do
+                local trimmed = string.gsub(line, "^%s*(.-)%s*$", "%1")
+                if trimmed ~= "" then table.insert(destinations, trimmed) end
+            end
+            payload = { id = form.id, name = form.name, action = form.transferType,
+                direction = form.direction, source = form.source, destinations = destinations,
+                schedule = scheduleForForm() }
         end
-        payload = { id = form.id, name = form.name, action = form.action, direction = form.direction,
-            source = form.source, destinations = destinations, schedule = scheduleForForm() }
-    else
-        operation = "save-bisync"
-        payload = { id = form.id, name = form.name, path1 = form.path1, path2 = form.path2,
-            resyncMode = form.resyncMode, schedule = scheduleForForm() }
     end
     runBackend(operation, noctalia.json.encode(payload))
     form = nil
@@ -302,23 +302,37 @@ end
 
 local function addReorderControls(controls, collection, entries, index)
     local entry = entries[index]
-    if index > 1 then
-        table.insert(controls, ui.button({ text = "↑", tooltip = "Move up", variant = "ghost", enabled = not busy,
-            onClick = function() runBackend("reorder-entry", collection, entry.id, entries[index - 1].id, "before") end }))
-    end
-    if index < #entries then
-        table.insert(controls, ui.button({ text = "↓", tooltip = "Move down", variant = "ghost", enabled = not busy,
-            onClick = function() runBackend("reorder-entry", collection, entry.id, entries[index + 1].id, "after") end }))
-    end
+    local canMoveUp = index > 1
+    local canMoveDown = index < #entries
+    table.insert(controls, ui.button({ text = "↑", tooltip = "Move up", variant = "ghost",
+        enabled = not busy and canMoveUp,
+        onClick = function()
+            if canMoveUp then
+                runBackend("reorder-entry", collection, entry.id, entries[index - 1].id, "before")
+            end
+        end }))
+    table.insert(controls, ui.button({ text = "↓", tooltip = "Move down", variant = "ghost",
+        enabled = not busy and canMoveDown,
+        onClick = function()
+            if canMoveDown then
+                runBackend("reorder-entry", collection, entry.id, entries[index + 1].id, "after")
+            end
+        end }))
 end
 
 function render()
     local head = {
-        ui.label({ text = "Rclone", fontSize = 20, fontWeight = "bold", color = "primary", flexGrow = 1 }),
-        ui.button({ glyph = "settings", tooltip = "Manage Rclone entries", variant = "ghost",
+        ui.label({ text = activeTab == "settings" and "Rclone settings" or "Rclone", fontSize = 20, fontWeight = "bold", color = "primary", flexGrow = 1 }),
+        ui.button({ glyph = activeTab == "settings" and "arrow-left" or "settings", tooltip = activeTab == "settings" and "Back to Rclone status" or "Manage Rclone entries", variant = "ghost", enabled = not busy,
             onClick = function()
-                panel.close()
-                noctalia.togglePanel("psark007/rclone-status:manage")
+                if activeTab == "settings" then
+                    activeTab = returnTab
+                else
+                    returnTab = activeTab
+                    activeTab = "settings"
+                end
+                form, pending = nil, nil
+                render()
             end }),
         ui.button({ glyph = "refresh", tooltip = "Refresh status", variant = "ghost", enabled = not busy, onClick = "refresh" }),
     }
@@ -327,9 +341,13 @@ function render()
     for _, item in ipairs(bisyncs) do if item.running then runningCount += 1 end end
     local tabs = {
         ui.button({ text = string.format("Mounts · %d/%d", (function() local n=0; for _, m in ipairs(mounts) do if m.mounted then n += 1 end end; return n end)(), #mounts), variant = activeTab == "mounts" and "secondary" or "ghost", onClick = function() activeTab="mounts"; form=nil; pending=nil; render() end, flexGrow = 1 }),
-        ui.button({ text = string.format("Transfers · %d/%d", runningCount, #tasks + #bisyncs), variant = activeTab == "tasks" and "secondary" or "ghost", onClick = function() activeTab="tasks"; form=nil; pending=nil; render() end, flexGrow = 1 }),
+        ui.button({ text = string.format("Tasks · %d/%d", runningCount, #tasks + #bisyncs), variant = activeTab == "tasks" and "secondary" or "ghost", onClick = function() activeTab="tasks"; form=nil; pending=nil; render() end, flexGrow = 1 }),
     }
     local addActions = {}
+    if activeTab == "settings" then
+        table.insert(addActions, ui.button({ text = "Add mount", glyph = "plus", variant = "primary", width = 160, enabled = not busy, onClick = function() beginForm("mount") end }))
+        table.insert(addActions, ui.button({ text = "Add task", glyph = "plus", variant = "primary", width = 160, enabled = not busy, onClick = function() beginForm("task") end }))
+    end
     local list = {}
     if notice ~= "" then table.insert(list, ui.label({ text = notice, color = "on_surface_variant", maxLines = 2 })) end
 
@@ -371,14 +389,42 @@ function render()
             table.insert(list, ui.input({ key = "mount-remote", value = form.remote, placeholder = "Remote path (e.g. drive:folder)", onChange = function(v) form.remote = v end }))
             table.insert(list, ui.input({ key = "mount-path", value = form.path, placeholder = "Local mountpoint (absolute or ~/...)", onChange = function(v) form.path = v end }))
         elseif form.kind == "task" then
+            local isBisync = form.transferType == "bisync"
             table.insert(list, ui.label({ text = form.id and "Edit task" or "Add task", fontWeight = "bold" }))
-            table.insert(list, ui.label({ text = "Destinations run sequentially. Copy preserves destination-only files; sync may delete them. Saving never starts a transfer.", color = "on_surface_variant", maxLines = 3 }))
             table.insert(list, ui.input({ key = "task-name", value = form.name, placeholder = "Task name", onChange = function(v) form.name = v end }))
-            table.insert(list, ui.select({ options = { "Copy", "Sync" }, selectedIndex = form.action == "sync" and 1 or 0, onChange = function(v) form.action = tonumber(v) == 1 and "sync" or "copy" end }))
-            table.insert(list, ui.select({ options = { "Local → remote (upload)", "Remote → local (download)" }, selectedIndex = form.direction == "download" and 1 or 0, onChange = function(v) form.direction = tonumber(v) == 1 and "download" or "upload" end }))
-            table.insert(list, ui.input({ key = "task-source", value = form.source, placeholder = "Source (local path or remote:path)", onChange = function(v) form.source = v end }))
-            table.insert(list, ui.label({ text = "Destinations · one per line", color = "on_surface_variant" }))
-            table.insert(list, ui.input({ key = "task-destinations", value = form.destinations, placeholder = "One local path or remote:path per line", multiline = true, height = 110, onChange = function(v) form.destinations = v end }))
+            table.insert(list, ui.label({ text = "Task type", color = "on_surface_variant" }))
+            local typeOptions = form.id and isBisync and { "Bisync" } or form.id and { "Copy", "Sync" } or { "Copy", "Sync", "Bisync" }
+            local typeValues = form.id and isBisync and { "bisync" } or form.id and { "copy", "sync" } or { "copy", "sync", "bisync" }
+            local typeIndex = 0
+            for index, value in ipairs(typeValues) do
+                if value == form.transferType then typeIndex = index - 1 end
+            end
+            table.insert(list, ui.select({ options = typeOptions, selectedIndex = typeIndex,
+                onChange = function(v)
+                    form.transferType = typeValues[tonumber(v) + 1]
+                    form.action = form.transferType
+                    render()
+                end }))
+            if isBisync then
+                table.insert(list, ui.label({ text = "Both folders must exist and must not overlap. Use Resync to establish a baseline before the first normal run.", color = "on_surface_variant", maxLines = 3 }))
+                table.insert(list, ui.input({ key = "task-path1", value = form.path1, placeholder = "Path 1 (absolute local folder or remote:path)", onChange = function(v) form.path1 = v end }))
+                table.insert(list, ui.input({ key = "task-path2", value = form.path2, placeholder = "Path 2 (absolute local folder or remote:path)", onChange = function(v) form.path2 = v end }))
+                local modes = { "Path 1", "Path 2", "Newer", "Older", "Larger", "Smaller" }
+                local modeValues = { "path1", "path2", "newer", "older", "larger", "smaller" }
+                local modeIndex = 0
+                for index, value in ipairs(modeValues) do
+                    if value == form.resyncMode then modeIndex = index - 1 end
+                end
+                table.insert(list, ui.label({ text = "Resync conflict preference", color = "on_surface_variant" }))
+                table.insert(list, ui.select({ options = modes, selectedIndex = modeIndex,
+                    onChange = function(v) form.resyncMode = modeValues[tonumber(v) + 1] end }))
+            else
+                table.insert(list, ui.label({ text = "Destinations run sequentially. Copy preserves destination-only files; Sync may delete them. Saving never starts a transfer.", color = "on_surface_variant", maxLines = 3 }))
+                table.insert(list, ui.select({ options = { "Local → remote (upload)", "Remote → local (download)" }, selectedIndex = form.direction == "download" and 1 or 0, onChange = function(v) form.direction = tonumber(v) == 1 and "download" or "upload" end }))
+                table.insert(list, ui.input({ key = "task-source", value = form.source, placeholder = "Source (local path or remote:path)", onChange = function(v) form.source = v end }))
+                table.insert(list, ui.label({ text = "Destinations · one per line", color = "on_surface_variant" }))
+                table.insert(list, ui.input({ key = "task-destinations", value = form.destinations, placeholder = "One local path or remote:path per line", multiline = true, height = 110, onChange = function(v) form.destinations = v end }))
+            end
             table.insert(list, ui.select({ options = { "Automatic schedule · Off", "Daily", "Weekly" },
                 selectedIndex = form.scheduleFrequency == "daily" and 1 or form.scheduleFrequency == "weekly" and 2 or 0,
                 onChange = function(v)
@@ -398,39 +444,6 @@ function render()
                         onChange = function(v) form.scheduleWeekday = string.lower(weekdays[tonumber(v) + 1]) end }))
                 end
             end
-        else
-            table.insert(list, ui.label({ text = form.id and "Edit Bisync pair" or "Add Bisync pair", fontWeight = "bold" }))
-            table.insert(list, ui.label({ text = "Both folders must exist and must not overlap. Initialize the baseline with Resync before scheduling normal runs.", color = "on_surface_variant", maxLines = 3 }))
-            table.insert(list, ui.input({ key = "bisync-name", value = form.name, placeholder = "Display name", onChange = function(v) form.name = v end }))
-            table.insert(list, ui.input({ key = "bisync-path1", value = form.path1, placeholder = "Path 1 (absolute local folder or remote:path)", onChange = function(v) form.path1 = v end }))
-            table.insert(list, ui.input({ key = "bisync-path2", value = form.path2, placeholder = "Path 2 (absolute local folder or remote:path)", onChange = function(v) form.path2 = v end }))
-            local modes = { "Path 1", "Path 2", "Newer", "Older", "Larger", "Smaller" }
-            local modeValues = { "path1", "path2", "newer", "older", "larger", "smaller" }
-            local modeIndex = 0
-            for index, value in ipairs(modeValues) do
-                if value == form.resyncMode then modeIndex = index - 1 end
-            end
-            table.insert(list, ui.select({ options = modes, selectedIndex = modeIndex,
-                onChange = function(v) form.resyncMode = modeValues[tonumber(v) + 1] end }))
-            table.insert(list, ui.select({ options = { "Automatic schedule · Off", "Daily", "Weekly" },
-                selectedIndex = form.scheduleFrequency == "daily" and 1 or form.scheduleFrequency == "weekly" and 2 or 0,
-                onChange = function(v)
-                    form.scheduleFrequency = tonumber(v) == 1 and "daily" or tonumber(v) == 2 and "weekly" or "off"
-                    render()
-                end }))
-            if form.scheduleFrequency ~= "off" then
-                table.insert(list, ui.input({ key = "bisync-schedule-time", value = form.scheduleTime,
-                    placeholder = "Time (24-hour local time, HH:MM)", onChange = function(v) form.scheduleTime = v end }))
-                if form.scheduleFrequency == "weekly" then
-                    local weekdays = { "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday" }
-                    local selected = 0
-                    for index, day in ipairs(weekdays) do
-                        if string.lower(day) == form.scheduleWeekday then selected = index - 1 end
-                    end
-                    table.insert(list, ui.select({ options = weekdays, selectedIndex = selected,
-                        onChange = function(v) form.scheduleWeekday = string.lower(weekdays[tonumber(v) + 1]) end }))
-                end
-            end
         end
         table.insert(list, ui.row({ gap = 8 }, {
             ui.button({ text = "Save", glyph = "device-floppy", variant = "primary", enabled = not busy, onClick = "saveForm" }),
@@ -439,6 +452,8 @@ function render()
     elseif activeTab == "settings" then
         table.insert(list, ui.label({ text = "Manage entries", fontWeight = "bold" }))
         table.insert(list, ui.label({ text = "Create, edit, reorder, or remove saved definitions here. Running entries must be stopped before editing or removal.", color = "on_surface_variant", maxLines = 2 }))
+        table.insert(list, ui.label({ text = "Mounts", fontWeight = "bold", color = "primary" }))
+        if #mounts == 0 then table.insert(list, ui.label({ text = "No mounts configured.", color = "on_surface_variant" })) end
         for index, mount in ipairs(mounts) do
             local controls = {
                 ui.button({ text = "Edit", variant = "ghost", enabled = not busy and not mount.mounted,
@@ -457,6 +472,9 @@ function render()
                 table.unpack(controls),
             }))
         end
+        table.insert(list, ui.separator({ orientation = "horizontal" }))
+        table.insert(list, ui.label({ text = "Tasks", fontWeight = "bold", color = "primary" }))
+        if #tasks + #bisyncs == 0 then table.insert(list, ui.label({ text = "No tasks configured.", color = "on_surface_variant" })) end
         for index, task in ipairs(tasks) do
             local controls = {
                 ui.button({ text = "Edit", variant = "ghost", enabled = not busy and not task.running,
@@ -492,9 +510,6 @@ function render()
                 }),
                 table.unpack(controls),
             }))
-        end
-        if #mounts + #tasks + #bisyncs == 0 then
-            table.insert(list, ui.label({ text = "No saved entries yet. Use the buttons above to add a mount, task, or Bisync pair.", color = "on_surface_variant" }))
         end
         table.insert(list, ui.separator({ orientation = "horizontal" }))
         table.insert(list, ui.label({ text = "Diagnostics · logs may contain filenames, paths, and provider errors", color = "on_surface_variant", maxLines = 2 }))
@@ -564,8 +579,8 @@ function render()
             table.insert(list, ui.separator({ orientation = "horizontal" }))
         end
     else
-        table.insert(list, ui.label({ text = "Transfer progress, speeds, and recent run status", color = "on_surface_variant" }))
-        if #tasks == 0 and #bisyncs == 0 then table.insert(list, ui.label({ text = "No transfers configured. Add a task or Bisync pair from Settings." })) end
+        table.insert(list, ui.label({ text = "Task progress, speeds, and recent run status", color = "on_surface_variant" }))
+        if #tasks == 0 and #bisyncs == 0 then table.insert(list, ui.label({ text = "No tasks configured. Add a task from Settings." })) end
         for index, task in ipairs(tasks) do
             local state = task.running and "Running" or task.status
             local direction = task.direction == "upload" and "Upload" or "Download"
@@ -601,9 +616,6 @@ function render()
                 ui.row({ gap = 6, align = "center" }, controls),
             }))
             table.insert(list, ui.separator({ orientation = "horizontal" }))
-        end
-        if #bisyncs > 0 then
-            table.insert(list, ui.label({ text = "Bisync pairs", fontWeight = "bold", color = "on_surface_variant" }))
         end
         for index, item in ipairs(bisyncs) do
             local state = item.running and "Running" or item.status
@@ -644,8 +656,8 @@ function render()
 
     local content = {
         ui.row({ align = "center", justify = "space_between" }, head),
-        ui.row({ gap = 6 }, tabs),
     }
+    if activeTab ~= "settings" then table.insert(content, ui.row({ gap = 6 }, tabs)) end
     if #addActions > 0 then
         table.insert(content, ui.row({ gap = 6, justify = "end" }, addActions))
     end
@@ -658,6 +670,8 @@ function openSettings()
 end
 
 function onOpen()
+    activeTab, returnTab = "mounts", "mounts"
+    form, pending = nil, nil
     loadSnapshot("Loading Rclone status…")
 end
 

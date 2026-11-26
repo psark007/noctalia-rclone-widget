@@ -1,14 +1,16 @@
 # Rclone Manager for Noctalia
 
-Manage Rclone mounts, copy/sync tasks, and Bisync pairs from Noctalia. New
-installs start empty; nothing mounts or transfers automatically. The plugin is
+Manage Rclone mounts and transfer tasks from Noctalia. Choose Copy, Sync, or
+Bisync as the type for each task. New installs start empty; nothing mounts or
+transfers automatically. The plugin is
 standalone and does not require GNOME Shell. Its default data directory is
 `~/.config/noctalia-rclone`; change it in Noctalia plugin settings to share
 definitions with another frontend.
 
 ## Use
 
-- Add mounts, tasks, and Bisync pairs in the Noctalia panel using explicit `remote:path` values.
+- Add mounts and tasks in the Noctalia panel using explicit `remote:path` values.
+  Choose Copy, Sync, or Bisync as the task type.
   Mountpoints must already exist and be empty. Active mounts cannot be edited or
   removed.
 - Use the panel's **Settings** tab to enable or disable logging and open log files. The data
@@ -18,10 +20,10 @@ definitions with another frontend.
   have only one run at a time; separate tasks may run concurrently. Multiple
   destinations run sequentially; a failed destination stops the task.
   Single-destination tasks can run in reverse.
-- Bisync pairs run on demand or on a daily/weekly schedule. Use **Resync** to
+- Bisync tasks run on demand or on a daily/weekly schedule. Use **Resync** to
   establish the baseline before the first scheduled run. Normal Bisync propagates
   changes and deletions both ways; Resync remains manual. It is not a real-time watcher.
-- Reorder mounts, tasks, and Bisync pairs with the up/down buttons in their rows.
+- Reorder mounts and tasks, including Bisync tasks, with the up/down buttons in their rows.
 - Run, Reverse, Resync, Stop, and Remove require confirmation.
 - **Sync can delete destination-only files**, including local files when
   downloading or reversing an upload. Check paths before confirming.
@@ -30,9 +32,10 @@ The bar shows counts such as `2M 1T` for two mounts and one active job;
 zero values are omitted. Hover the cloud for transfer totals, speed, ETA, and
 up to three active filenames per transfer. The status popup separates mount
 status from transfer progress; running jobs show aggregate and per-file progress
-and speed. The settings button opens a separate management popup, with distinct
-Mounts, Tasks, and Bisync sections for adding, editing, reordering, and removing
-definitions. Routine mount and transfer actions remain in the status popup.
+and speed. The settings button opens the panel's management view, with distinct
+Mounts and Tasks sections for adding, editing, reordering, and removing
+definitions. Bisync is one of the task types. Routine mount and transfer actions
+remain in the status view.
 Status refreshes every two seconds. Work runs
 in transient `systemd --user` services, so closing or reloading Noctalia does
 not stop it: stop transfers and unmount explicitly.
@@ -84,7 +87,7 @@ credentials. Do not commit `rclone.conf`, saved definitions, logs, or history.
 
 There is no built-in import/export button. Mount, task, and Bisync definitions
 are stored in the selected data directory as `mounts.json`, `tasks.json`, and
-`bisyncs.json`. Stop active mounts, tasks, and Bisync runs, then copy these files
+`bisyncs.json`. Stop active mounts and tasks, including Bisync tasks, then copy these files
 to the same directory on the other device. Do not copy `.state` unless run
 history and logs should be transferred too.
 
@@ -94,7 +97,7 @@ for mountpoints, task sources and destinations, Bisync folders, and mount
 Mountpoints must already exist and be empty. Configure the same Rclone remote
 names separately on the destination device; remote credentials are stored in
 Rclone's separate `rclone.conf` and must be transferred or configured securely.
-Review copied definitions before starting any mount, task, or Bisync pair.
+Review copied definitions before starting any mount or task.
 
 ## Install and develop
 

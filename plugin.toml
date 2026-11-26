@@ -7,7 +7,7 @@ license = "MIT"
 dependencies = ["python3", "rclone"]
 tags = ["bar", "storage", "utility"]
 icon = "cloud"
-description = "Manage Rclone mounts, scheduled transfers, and Bisync pairs from Noctalia."
+description = "Manage Rclone mounts and scheduled Copy, Sync, and Bisync tasks from Noctalia."
 
 [[service]]
 id = "status-service"
