@@ -1,6 +1,6 @@
 id = "psark007/rclone-status"
 name = "Rclone Manager"
-version = "1.1.0"
+version = "1.1.1"
 plugin_api = 24
 author = "psark007"
 license = "MIT"

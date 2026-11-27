@@ -89,7 +89,7 @@ local function applyRuntime(targets, updates)
     for _, target in ipairs(targets or {}) do
         local latest = byId[target.id]
         if latest then
-            for _, key in ipairs({ "running", "status", "stats", "destination", "total", "history",
+            for _, key in ipairs({ "mounted", "running", "status", "stats", "destination", "total", "history",
                 "startedAt", "finishedAt", "exitCode", "failure", "log", "uploads" }) do
                 target[key] = latest[key]
             end
