@@ -580,14 +580,22 @@ def validate_task(payload):
     action = payload.get("action")
     direction = payload.get("direction")
     destinations = payload.get("destinations")
-    if not name or action not in ("copy", "sync") or direction not in ("upload", "download"):
-        raise UserError("Enter a task name, direction, and copy or sync action")
+    if not name or action not in ("copy", "sync") or direction not in ("upload", "download", "remote", "local"):
+        raise UserError("Enter a task name, valid direction, and copy or sync action")
     if not isinstance(destinations, list) or not destinations or any(not isinstance(d, str) for d in destinations):
         raise UserError("Enter at least one destination")
-    local = local_path if direction == "upload" else remote_path
-    target = remote_path if direction == "upload" else local_path
-    source = local(payload.get("source", ""))
-    destinations = [target(d) for d in destinations]
+    if direction == "upload":
+        source = local_path(payload.get("source", ""))
+        destinations = [remote_path(d) for d in destinations]
+    elif direction == "download":
+        source = remote_path(payload.get("source", ""))
+        destinations = [local_path(d) for d in destinations]
+    elif direction == "remote":
+        source = remote_path(payload.get("source", ""))
+        destinations = [remote_path(d) for d in destinations]
+    else:
+        source = local_path(payload.get("source", ""))
+        destinations = [local_path(d) for d in destinations]
     if len(set(destinations)) != len(destinations):
         raise UserError("Duplicate destinations are not allowed")
     schedule = payload.get("schedule")
@@ -711,8 +719,9 @@ def worker(item_id, reverse):
             raise UserError("Reverse requires one destination")
         source = item["destinations"][0] if reverse else item["source"]
         targets = [item["source"]] if reverse else item["destinations"]
-        direction = ("download" if item["direction"] == "upload" else "upload") if reverse else item["direction"]
-        if direction == "upload" and not Path(source).is_dir():
+        direction = ("download" if item["direction"] == "upload" else "upload") \
+            if reverse and item["direction"] in ("upload", "download") else item["direction"]
+        if direction in ("upload", "local") and not Path(source).is_dir():
             raise UserError("Local source folder does not exist")
         log = None
         record_log = logging_enabled()
@@ -835,6 +844,99 @@ def save_bisync(payload):
                 pass
             raise
         return {"message": "Bisync folder pair saved; no files were changed"}
+
+
+def convert_task(payload):
+    source_type = payload.get("from")
+    target_type = payload.get("to")
+    item_id = payload.get("id")
+    if source_type not in ("task", "bisync") or target_type not in ("task", "bisync") or source_type == target_type:
+        raise UserError("Invalid task type conversion")
+    if not isinstance(item_id, str) or not item_id:
+        raise UserError("Task to convert was not identified")
+
+    with file_lock(CONFIG / "definitions.lock"):
+        tasks = read_list("tasks")
+        bisyncs = read_list("bisyncs")
+        if source_type == "task":
+            old = next((entry for entry in tasks if entry["id"] == item_id), None)
+            if not old:
+                raise UserError("Task not found")
+            if task_unit(old) in active_tasks():
+                raise UserError("Stop the task before changing its type")
+            if len(old["destinations"]) != 1:
+                raise UserError("Bisync conversion requires a task with exactly one destination")
+            data = validate_bisync(payload)
+            if any(any(bisync_roots_overlap(path, existing)
+                       for path in (data["path1"], data["path2"])
+                       for existing in (entry["path1"], entry["path2"])) for entry in bisyncs):
+                raise UserError("These folders overlap another Bisync pair; overlapping pairs can interfere")
+            port = old.get("port") or available_port(read_list("mounts"), tasks, bisyncs)
+            new_item = {"id": item_id, **data, "port": port}
+            new_tasks = [entry for entry in tasks if entry["id"] != item_id]
+            new_bisyncs = bisyncs + [new_item]
+            old_key, new_key = item_id, f"bisync:{item_id}"
+            old_kind, new_kind = "task", "bisync"
+        else:
+            old = next((entry for entry in bisyncs if entry["id"] == item_id), None)
+            if not old:
+                raise UserError("Bisync task not found")
+            if bisync_unit(old) in active_tasks():
+                raise UserError("Stop Bisync before changing its type")
+            data = validate_task(payload)
+            port = old.get("port") or available_port(read_list("mounts"), tasks, bisyncs)
+            new_item = {"id": item_id, **data, "port": port}
+            new_tasks = tasks + [new_item]
+            new_bisyncs = [entry for entry in bisyncs if entry["id"] != item_id]
+            old_key, new_key = f"bisync:{item_id}", item_id
+            old_kind, new_kind = "bisync", "task"
+
+        try:
+            if old_kind == "task":
+                sync_task_schedule({**old, "schedule": None})
+            else:
+                sync_bisync_schedule({**old, "schedule": None})
+            write_json(CONFIG / "tasks.json", new_tasks)
+            write_json(CONFIG / "bisyncs.json", new_bisyncs)
+            if new_kind == "task":
+                sync_task_schedule(new_item)
+            else:
+                sync_bisync_schedule(new_item)
+            with file_lock(STATE / "runs.lock"):
+                current_runs = read_state()
+                previous = current_runs.pop(old_key, None)
+                if previous is not None:
+                    existing = current_runs.get(new_key, {})
+                    histories = list(previous.get("history", [])) + list(existing.get("history", []))
+                    seen = set()
+                    merged = []
+                    for run in histories:
+                        run_id = run.get("runId")
+                        marker = run_id or (run.get("startedAt"), run.get("finishedAt"), run.get("status"))
+                        if marker not in seen:
+                            seen.add(marker)
+                            merged.append(run)
+                    latest = previous
+                    if existing.get("startedAt", "") > previous.get("startedAt", ""):
+                        latest = existing
+                    current_runs[new_key] = {**latest, "history": merged[:TASK_HISTORY_LIMIT]}
+                    write_json(STATE / "runs.json", current_runs)
+        except Exception:
+            write_json(CONFIG / "tasks.json", tasks)
+            write_json(CONFIG / "bisyncs.json", bisyncs)
+            try:
+                if new_kind == "task":
+                    sync_task_schedule({**new_item, "schedule": None})
+                else:
+                    sync_bisync_schedule({**new_item, "schedule": None})
+                if old_kind == "task":
+                    sync_task_schedule(old)
+                else:
+                    sync_bisync_schedule(old)
+            except Exception:
+                pass
+            raise
+    return {"message": "Task type changed; saved paths and schedule were retained"}
 
 
 def delete_bisync(item_id):
@@ -1110,6 +1212,8 @@ def main(argv):
         data = json.loads(argv[2])
         result = save_mount(data) if operation == "save-mount" else \
             save_task(data) if operation == "save-task" else save_bisync(data)
+    elif operation == "convert-task":
+        result = convert_task(json.loads(argv[2]))
     elif operation == "delete-mount":
         result = delete_mount(argv[2])
     elif operation == "delete-task":

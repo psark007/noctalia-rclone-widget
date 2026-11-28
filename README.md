@@ -9,8 +9,14 @@ definitions with another frontend.
 
 ## Use
 
-- Add mounts and tasks in the Noctalia panel using explicit `remote:path` values.
-  Choose Copy, Sync, or Bisync as the task type.
+- Add mounts and tasks in the Noctalia panel. Copy/Sync endpoints can be local
+  paths or explicit `remote:path` values; supported directions include local to
+  remote, remote to local, remote to remote, and local to local. Bisync always
+  pairs exactly two folders.
+- Edit a single-destination Copy/Sync task to turn it into Bisync, or convert a
+  Bisync task back to Copy/Sync. The paths, schedule, and run history carry over.
+  A multi-destination task must first be split into single-destination tasks
+  before converting one to Bisync, so no destinations are silently dropped.
   Mountpoints must already exist and be empty. Active mounts cannot be edited or
   removed.
 - Use the panel's **Settings** tab to enable or disable logging and open log files. The data
@@ -21,7 +27,8 @@ definitions with another frontend.
   destinations run sequentially; a failed destination stops the task.
   Single-destination tasks can run in reverse.
 - Bisync tasks run on demand or on a daily/weekly schedule. Use **Resync** to
-  establish the baseline before the first scheduled run. Normal Bisync propagates
+  establish the baseline before the first normal run, including before the next
+  scheduled run after converting a scheduled task. Normal Bisync propagates
   changes and deletions both ways; Resync remains manual. It is not a real-time watcher.
 - Reorder mounts and tasks, including Bisync tasks, with the up/down buttons in their rows.
 - Run, Reverse, Resync, Stop, and Remove require confirmation.
