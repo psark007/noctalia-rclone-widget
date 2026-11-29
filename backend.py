@@ -141,20 +141,24 @@ def logs_dir():
 def log_path(item_id, kind):
     if not re.fullmatch(r"[0-9a-f]{32}", item_id):
         raise UserError("Invalid entry ID for diagnostics")
-    return logs_dir() / f"{kind}-{item_id}-{uuid4().hex}.log"
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    return logs_dir() / f"{timestamp}_{kind}-{item_id}-{uuid4().hex}.log"
 
 
 def latest_log(item_id, kind):
     if not re.fullmatch(r"[0-9a-f]{32}", item_id) or not (STATE / "logs").is_dir():
         return None
-    matches = sorted((STATE / "logs").glob(f"{kind}-{item_id}-*.log"),
-                     key=lambda path: path.stat().st_mtime, reverse=True)
+    matches = sorted((path for path in (STATE / "logs").glob("*.log")
+                      if re.fullmatch(
+                          rf"(?:\d{{4}}-\d{{2}}-\d{{2}}_\d{{2}}-\d{{2}}-\d{{2}}_)?{kind}-{item_id}-[0-9a-f]{{32}}\.log",
+                          path.name)), key=lambda path: path.stat().st_mtime, reverse=True)
     return str(matches[0]) if matches else None
 
 
 def owned_logs():
     return [path for path in logs_dir().glob("*.log") if re.fullmatch(
-        r"(?:task|mount|bisync)-[0-9a-f]{32}-[0-9a-f]{32}\.log", path.name)]
+        r"(?:\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_)?(?:task|mount|bisync)-[0-9a-f]{32}-[0-9a-f]{32}\.log",
+        path.name)]
 
 
 def prune_logs(protected=None):
@@ -341,7 +345,8 @@ def bisync_unit(item):
 
 
 def schedule_unit(item, kind="task"):
-    prefix = "gnome-rclone-schedule" if kind == "task" else "gnome-rclone-bisync-schedule"
+    prefix = {"task": "gnome-rclone-schedule", "bisync": "gnome-rclone-bisync-schedule",
+              "pipeline": "noctalia-rclone-pipeline-schedule"}[kind]
     return f"{prefix}-{item['id']}"
 
 
@@ -362,8 +367,9 @@ def schedule_files(item, kind="task"):
     timer = user_units / f"{name}.timer"
     calendar = f"*-*-* {schedule['time']}:00" if schedule["frequency"] == "daily" else \
         f"{schedule['weekday'].capitalize()} *-*-* {schedule['time']}:00"
-    operation = "scheduled-bisync-run" if kind == "bisync" else "scheduled-run"
-    label = "Bisync" if kind == "bisync" else "task"
+    operation = {"task": "scheduled-run", "bisync": "scheduled-bisync-run",
+                 "pipeline": "scheduled-pipeline-run"}[kind]
+    label = {"task": "task", "bisync": "Bisync", "pipeline": "pipeline"}[kind]
     executable = " ".join(systemd_quote(arg) for arg in (
         sys.executable, str(Path(__file__).resolve()), "--config-dir", str(CONFIG), operation, item["id"]))
     service_text = (f"[Unit]\nDescription=Scheduled Rclone {label}\n\n[Service]\n"
@@ -409,6 +415,10 @@ def sync_bisync_schedule(item):
     sync_schedule(item, "bisync")
 
 
+def sync_pipeline_schedule(item):
+    sync_schedule(item, "pipeline")
+
+
 def atomic_write_text(path, value, mode=0o600):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
@@ -435,9 +445,11 @@ def active(unit):
 def active_tasks():
     result = command([tool("systemctl"), "--user", "list-units", "--no-legend", "--plain",
                       "--type=service", "--state=active,activating", "gnome-rclone-task-*.service",
-                      "gnome-rclone-bisync-*.service", "rclone-task-*.service"], timeout=5)
+                      "gnome-rclone-bisync-*.service", "rclone-task-*.service",
+                      "noctalia-rclone-pipeline-*.service"], timeout=5)
     return [line.split()[0] for line in result.stdout.splitlines()
-            if line.startswith(("gnome-rclone-task-", "gnome-rclone-bisync-", "rclone-task-"))]
+            if line.startswith(("gnome-rclone-task-", "gnome-rclone-bisync-", "rclone-task-",
+                                "noctalia-rclone-pipeline-"))]
 
 
 def guard_mount(item, new_path=None):
@@ -497,12 +509,38 @@ def delete_mount(item_id):
         return {"message": "Saved entry removed; cache and remote files were left untouched"}
 
 
+def ordered_task_ids(tasks=None, bisyncs=None):
+    tasks = read_list("tasks") if tasks is None else tasks
+    bisyncs = read_list("bisyncs") if bisyncs is None else bisyncs
+    entries = tasks + bisyncs
+    valid = {item["id"] for item in entries}
+    path = CONFIG / "task-order.json"
+    saved = []
+    if path.exists():
+        try:
+            data = json.loads(path.read_text())
+            if isinstance(data, list):
+                saved = [item_id for item_id in data if isinstance(item_id, str) and item_id in valid]
+        except (OSError, ValueError):
+            raise UserError("Invalid task order file; refusing changes")
+    seen = set(saved)
+    return saved + [item["id"] for item in entries if item["id"] not in seen]
+
+
 def reorder_entry(collection, item_id, target_id, position):
-    files = {"mounts": "mounts", "tasks": "tasks", "bisyncs": "bisyncs"}
-    if collection not in files or position not in ("before", "after"):
+    if collection not in ("mounts", "tasks") or position not in ("before", "after"):
         raise UserError("Invalid list reorder request")
     with file_lock(CONFIG / "definitions.lock"):
-        entries = read_list(files[collection])
+        if collection == "mounts":
+            entries = read_list("mounts")
+            path = CONFIG / "mounts.json"
+        else:
+            tasks = read_list("tasks")
+            bisyncs = read_list("bisyncs")
+            by_id = {item["id"]: item for item in tasks + bisyncs}
+            order = ordered_task_ids(tasks, bisyncs)
+            entries = [by_id[entry_id] for entry_id in order]
+            path = CONFIG / "task-order.json"
         source_index = next((i for i, entry in enumerate(entries) if entry.get("id") == item_id), None)
         if source_index is None:
             raise UserError("Entry not found")
@@ -512,7 +550,10 @@ def reorder_entry(collection, item_id, target_id, position):
             raise UserError("Drop target not found")
         insert_at = target_index if position == "before" else target_index + 1
         entries.insert(insert_at, entry)
-        write_json(CONFIG / f"{files[collection]}.json", entries)
+        if collection == "mounts":
+            write_json(path, entries)
+        else:
+            write_json(path, [item["id"] for item in entries])
         return {"message": "Order saved"}
 
 
@@ -651,6 +692,9 @@ def _save_task(payload):
 
 def delete_task(item_id):
     with file_lock(CONFIG / "definitions.lock"):
+        if any(any(step.get("type") == "task" and step.get("id") == item_id
+                   for step in pipeline.get("steps", [])) for pipeline in read_list("pipelines")):
+            raise UserError("Remove this task from its pipelines before deleting it")
         return _delete_task(item_id)
 
 
@@ -856,6 +900,9 @@ def convert_task(payload):
         raise UserError("Task to convert was not identified")
 
     with file_lock(CONFIG / "definitions.lock"):
+        if any(any(step.get("id") == item_id for step in pipeline.get("steps", []))
+               for pipeline in read_list("pipelines")):
+            raise UserError("Remove this entry from its pipelines before changing its type")
         tasks = read_list("tasks")
         bisyncs = read_list("bisyncs")
         if source_type == "task":
@@ -941,6 +988,9 @@ def convert_task(payload):
 
 def delete_bisync(item_id):
     with file_lock(CONFIG / "definitions.lock"):
+        if any(any(step.get("type") == "bisync" and step.get("id") == item_id
+                   for step in pipeline.get("steps", [])) for pipeline in read_list("pipelines")):
+            raise UserError("Remove this Bisync pair from its pipelines before deleting it")
         bisyncs = read_list("bisyncs")
         item = next((entry for entry in bisyncs if entry["id"] == item_id), None)
         if not item:
@@ -1037,6 +1087,170 @@ def stop_bisync(item_id):
             "Bisync had already finished; check its latest result"}
 
 
+def pipeline_unit(item):
+    return f"noctalia-rclone-pipeline-{item['id']}.service"
+
+
+def validate_pipeline(payload):
+    name = str(payload.get("name", "")).strip()
+    steps = payload.get("steps")
+    if not name or not isinstance(steps, list) or not steps:
+        raise UserError("Enter a pipeline name and at least one step")
+    task_ids = {item["id"] for item in read_list("tasks")}
+    bisync_ids = {item["id"] for item in read_list("bisyncs")}
+    clean_steps = []
+    seen_steps = set()
+    for step in steps:
+        if not isinstance(step, dict) or step.get("type") not in ("task", "bisync"):
+            raise UserError("Pipeline steps must refer to a task or Bisync pair")
+        valid = task_ids if step["type"] == "task" else bisync_ids
+        if step.get("id") not in valid:
+            raise UserError("A pipeline step refers to a missing task")
+        marker = (step["type"], step["id"])
+        if marker in seen_steps:
+            raise UserError("A pipeline can include a task only once")
+        seen_steps.add(marker)
+        clean_steps.append({"type": step["type"], "id": step["id"]})
+    schedule = payload.get("schedule")
+    if schedule is not None:
+        if not isinstance(schedule, dict):
+            raise UserError("Invalid pipeline schedule")
+        frequency, time_of_day = schedule.get("frequency"), schedule.get("time")
+        weekday = schedule.get("weekday", "monday")
+        if frequency not in ("daily", "weekly") or not isinstance(time_of_day, str) or not re.fullmatch(
+                r"(?:[01]\d|2[0-3]):[0-5]\d", time_of_day):
+            raise UserError("Choose a valid daily or weekly schedule time")
+        if frequency == "weekly" and weekday not in (
+                "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"):
+            raise UserError("Choose a valid weekday for the weekly schedule")
+        schedule = {"frequency": frequency, "time": time_of_day}
+        if frequency == "weekly":
+            schedule["weekday"] = weekday
+        for step in clean_steps:
+            definitions = read_list("tasks" if step["type"] == "task" else "bisyncs")
+            definition = next(entry for entry in definitions if entry["id"] == step["id"])
+            if definition.get("schedule"):
+                raise UserError("Turn off schedules on pipeline steps; schedule the pipeline instead")
+    return {"name": name, "steps": clean_steps, "schedule": schedule}
+
+
+def save_pipeline(payload):
+    with file_lock(CONFIG / "definitions.lock"):
+        pipelines = read_list("pipelines")
+        old = next((item for item in pipelines if item["id"] == payload.get("id")), None)
+        if old and pipeline_unit(old) in active_tasks():
+            raise UserError("Stop this pipeline before editing it")
+        data = validate_pipeline(payload)
+        item = {"id": old["id"] if old else uuid4().hex, **data}
+        updated = [item if entry["id"] == item["id"] else entry for entry in pipelines] if old else pipelines + [item]
+        try:
+            sync_pipeline_schedule(item)
+            write_json(CONFIG / "pipelines.json", updated)
+        except Exception:
+            if old:
+                sync_pipeline_schedule(old)
+            raise
+    return {"message": "Pipeline saved"}
+
+
+def delete_pipeline(item_id):
+    with file_lock(CONFIG / "definitions.lock"):
+        pipelines = read_list("pipelines")
+        item = next((entry for entry in pipelines if entry["id"] == item_id), None)
+        if not item:
+            raise UserError("Pipeline not found")
+        if pipeline_unit(item) in active_tasks():
+            raise UserError("Stop the pipeline before removing it")
+        sync_pipeline_schedule({**item, "schedule": None})
+        write_json(CONFIG / "pipelines.json", [entry for entry in pipelines if entry["id"] != item_id])
+        return {"message": "Pipeline removed; its tasks were left unchanged"}
+
+
+def start_pipeline(item_id):
+    item = next((entry for entry in read_list("pipelines") if entry["id"] == item_id), None)
+    if not item:
+        raise UserError("Pipeline not found")
+    if pipeline_unit(item) in active_tasks():
+        raise UserError("This pipeline is already running")
+    key = f"pipeline:{item_id}"
+    with file_lock(STATE / "runs.lock"):
+        runs = read_state()
+        previous = runs.get(key, {})
+        if recently_starting(previous):
+            raise UserError("This pipeline is already starting; check status in a few seconds")
+        history = record_history(previous)
+        runs[key] = {"history": history, "runId": uuid4().hex, "status": "Starting",
+                     "startedAt": datetime.now(timezone.utc).isoformat(), "finishedAt": "",
+                     "step": 0, "total": len(item["steps"]), "currentStep": None,
+                     "exitCode": None, "failure": None}
+        write_json(STATE / "runs.json", runs)
+    try:
+        command([tool("systemd-run"), "--user", f"--unit={pipeline_unit(item)[:-8]}", "--collect",
+                 *backend_command("pipeline-worker", item_id)])
+    except UserError:
+        finish_run(key, "Failed", failure="Could not start pipeline user service")
+        raise
+    return {"message": "Pipeline started; steps run in order and stop after the first failure"}
+
+
+def pipeline_worker(item_id):
+    key = f"pipeline:{item_id}"
+    item = next((entry for entry in read_list("pipelines") if entry["id"] == item_id), None)
+    if not item:
+        finish_run(key, "Failed", failure="Pipeline definition missing")
+        return 1
+    try:
+        updated_run(key, status="Running")
+        for index, step in enumerate(item["steps"], start=1):
+            runs = read_state()
+            if runs.get(key, {}).get("status") == "Stopped":
+                return 1
+            target_key = step["id"] if step["type"] == "task" else f"bisync:{step['id']}"
+            updated_run(key, step=index, currentStep=step)
+            if step["type"] == "task":
+                start_task(step["id"])
+            else:
+                start_bisync(step["id"], "run")
+            while True:
+                runs = read_state()
+                pipeline_run = runs.get(key, {})
+                if pipeline_run.get("status") == "Stopped":
+                    return 1
+                child = runs.get(target_key, {})
+                if child.get("status") in ("Completed", "Failed", "Stopped", "Interrupted"):
+                    if child["status"] != "Completed":
+                        finish_run(key, "Failed", exitCode=child.get("exitCode"),
+                                   failure=f"Step {index} ({child['status'].lower()}) did not complete")
+                        return 1
+                    break
+                time.sleep(1)
+        finish_run(key, "Completed", exitCode=0, currentStep=None)
+        return 0
+    except (UserError, OSError) as exc:
+        finish_run(key, "Failed", failure=str(exc) if isinstance(exc, UserError) else "Local setup failed")
+        return 1
+
+
+def stop_pipeline(item_id):
+    item = next((entry for entry in read_list("pipelines") if entry["id"] == item_id), None)
+    if not item or pipeline_unit(item) not in active_tasks():
+        raise UserError("Pipeline is not running")
+    key = f"pipeline:{item_id}"
+    run = read_state().get(key, {})
+    step = run.get("currentStep")
+    if step:
+        try:
+            if step["type"] == "task":
+                stop_task(step["id"])
+            else:
+                stop_bisync(step["id"])
+        except UserError:
+            pass
+    finish_run(key, "Stopped")
+    command([tool("systemctl"), "--user", "stop", pipeline_unit(item)], timeout=30, check=False)
+    return {"message": "Pipeline stopped; its current step was stopped"}
+
+
 def rc_call(port, endpoint):
     try:
         # RC uses POST; cap the queue response so a very large mount cannot
@@ -1090,6 +1304,17 @@ def stats(port):
     checking = data.get("checking")
     if isinstance(checking, list):
         result["checking"] = [name for name in checking[:8] if isinstance(name, str)]
+    completed = result.get("transfers") if isinstance(result.get("transfers"), int) else 0
+    planned = result.get("totalTransfers") if isinstance(result.get("totalTransfers"), int) else None
+    speed = result.get("speed") if isinstance(result.get("speed"), (int, float)) else 0
+    if result.get("transferring") and not (planned is not None and completed >= planned and not speed):
+        result["phase"] = "Transferring"
+    elif result.get("checking"):
+        result["phase"] = "Checking files"
+    elif completed and planned is not None and completed >= planned:
+        result["phase"] = "No active file transfers"
+    else:
+        result["phase"] = "Scanning files"
     return result
 
 
@@ -1127,6 +1352,8 @@ def snapshot():
                        "stats": stats(item["port"]) if is_mounted else None,
                        "uploads": vfs_status(item["port"]) if is_mounted else None,
                        "log": latest_log(item["id"], "mount")})
+    task_positions = {item_id: index for index, item_id in enumerate(
+        ordered_task_ids(read_list("tasks"), read_list("bisyncs")), start=1)}
     tasks = []
     for item in read_list("tasks"):
         running = task_unit(item) in units
@@ -1138,7 +1365,7 @@ def snapshot():
                 status = "Interrupted"  # e.g. killed outside our Stop command
         history = record_history({**run, "status": status}) if status in (
             "Completed", "Failed", "Stopped", "Interrupted") else run.get("history", [])
-        tasks.append({"id": item["id"], "name": item["name"], "action": item["action"],
+        tasks.append({"id": item["id"], "order": task_positions[item["id"]], "name": item["name"], "action": item["action"],
                       "direction": item["direction"], "destinations": len(item["destinations"]),
                       "schedule": item.get("schedule"),
                       "running": running, "status": status if running or status != "Starting" else "Starting",
@@ -1158,7 +1385,7 @@ def snapshot():
             status = "Interrupted"
         history = record_history({**run, "status": status}) if status in (
             "Completed", "Failed", "Stopped", "Interrupted") else run.get("history", [])
-        bisyncs.append({"id": item["id"], "name": item["name"], "path1": item["path1"],
+        bisyncs.append({"id": item["id"], "order": task_positions[item["id"]], "name": item["name"], "path1": item["path1"],
                         "path2": item["path2"], "resyncMode": item.get("resyncMode", "path1"),
                         "schedule": item.get("schedule"),
                         "running": running, "status": status if running or status != "Starting" else "Starting",
@@ -1169,7 +1396,30 @@ def snapshot():
                         else None,
                         "history": history,
                         "stats": stats(item["port"]) if running and status == "Running" and "port" in item else None})
-    result = {"mounts": mounts, "tasks": tasks, "activeTaskUnits": units}
+    pipelines = []
+    for item in read_list("pipelines"):
+        unit = pipeline_unit(item)
+        running = unit in units
+        key = f"pipeline:{item['id']}"
+        run = runs.get(key, {})
+        status = run.get("status", "Ready")
+        if status in ("Running", "Starting") and not running and not recently_starting(run):
+            status = "Interrupted"
+        history = record_history({**run, "status": status}) if status in (
+            "Completed", "Failed", "Stopped", "Interrupted") else run.get("history", [])
+        step = run.get("currentStep")
+        step_name = None
+        if step:
+            source = read_list("tasks" if step.get("type") == "task" else "bisyncs")
+            definition = next((entry for entry in source if entry["id"] == step.get("id")), None)
+            step_name = definition.get("name") if definition else None
+        pipelines.append({"id": item["id"], "name": item["name"], "steps": item["steps"],
+                          "schedule": item.get("schedule"), "running": running, "status": status,
+                          "step": run.get("step", 0), "total": run.get("total", len(item["steps"])),
+                          "currentStepName": step_name, "failure": run.get("failure"),
+                          "startedAt": run.get("startedAt", ""), "finishedAt": run.get("finishedAt", ""),
+                          "history": history})
+    result = {"mounts": mounts, "tasks": tasks, "activeTaskUnits": units, "pipelines": pipelines}
     if bisyncs:
         result["bisyncs"] = bisyncs
     return result
@@ -1198,6 +1448,11 @@ def main(argv):
     if operation == "scheduled-bisync-run":
         start_bisync(argv[2], "run")
         return 0
+    if operation == "scheduled-pipeline-run":
+        start_pipeline(argv[2])
+        return 0
+    if operation == "pipeline-worker":
+        return pipeline_worker(argv[2])
     if operation == "mount-worker":
         return mount_worker(argv[2])
     if operation == "snapshot":
@@ -1207,11 +1462,13 @@ def main(argv):
     elif operation == "definitions":
         result = {"mounts": read_list("mounts"), "tasks": read_list("tasks"),
                   "bisyncs": read_list("bisyncs"),
-                  "logging": logging_enabled()}
-    elif operation in ("save-mount", "save-task", "save-bisync"):
+                  "pipelines": read_list("pipelines"),
+                  "taskOrder": ordered_task_ids(), "logging": logging_enabled()}
+    elif operation in ("save-mount", "save-task", "save-bisync", "save-pipeline"):
         data = json.loads(argv[2])
         result = save_mount(data) if operation == "save-mount" else \
-            save_task(data) if operation == "save-task" else save_bisync(data)
+            save_task(data) if operation == "save-task" else \
+            save_bisync(data) if operation == "save-bisync" else save_pipeline(data)
     elif operation == "convert-task":
         result = convert_task(json.loads(argv[2]))
     elif operation == "delete-mount":
@@ -1220,6 +1477,12 @@ def main(argv):
         result = delete_task(argv[2])
     elif operation == "delete-bisync":
         result = delete_bisync(argv[2])
+    elif operation == "delete-pipeline":
+        result = delete_pipeline(argv[2])
+    elif operation == "run-pipeline":
+        result = start_pipeline(argv[2])
+    elif operation == "stop-pipeline":
+        result = stop_pipeline(argv[2])
     elif operation == "reorder-entry":
         result = reorder_entry(argv[2], argv[3], argv[4], argv[5])
     elif operation in ("mount", "unmount", "open"):

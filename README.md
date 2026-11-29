@@ -30,13 +30,18 @@ definitions with another frontend.
   establish the baseline before the first normal run, including before the next
   scheduled run after converting a scheduled task. Normal Bisync propagates
   changes and deletions both ways; Resync remains manual. It is not a real-time watcher.
+- Create a pipeline to run existing Copy, Sync, and Bisync tasks in sequence.
+  It stops at the first failed step and can be scheduled daily or weekly. Turn
+  off individual schedules for tasks included in a scheduled pipeline. Resync
+  each Bisync pair once before adding it to a pipeline.
 - Reorder mounts and tasks, including Bisync tasks, with the up/down buttons in their rows.
 - Run, Reverse, Resync, Stop, and Remove require confirmation.
 - **Sync can delete destination-only files**, including local files when
   downloading or reversing an upload. Check paths before confirming.
 
-The bar shows counts such as `2M 1T` for two mounts and one active job;
-zero values are omitted. Hover the cloud for transfer totals, speed, ETA, and
+The bar shows counts such as `2M 1T` for two mounts and one active job; mount
+counts are blue, transfer counts are green, and zero values are omitted. Hover
+the cloud for transfer totals, speed, ETA, and
 up to three active filenames per transfer. The status popup separates mount
 status from transfer progress; running jobs show aggregate and per-file progress
 and speed. The settings button opens the panel's management view, with distinct
@@ -48,6 +53,13 @@ in transient `systemd --user` services, so closing or reloading Noctalia does
 not stop it: stop transfers and unmount explicitly.
 Schedules use the user systemd manager. With lingering disabled, a missed timer
 activation is picked up when the user session starts again.
+
+Stopping or interrupting a Copy/Sync task does not resume a partially uploaded
+file from its exact byte offset. A later run skips files that already match and
+retries incomplete files. Bisync interruption is more sensitive: stop it with
+the widget's **Stop** button when possible, and inspect its log if the next run
+reports that a resync is needed. Do not choose **Resync** without reviewing
+which side should win conflicts.
 
 ## Mount caching
 
@@ -71,7 +83,8 @@ affect transfers.
 The panel's **Settings** tab provides log access and a logging toggle. Opt-in
 logging is off by default. Logs are kept under
 the selected data directory's `.state/logs/` directory, with private directory and file
-permissions and bounded retention. Logs may contain filenames, paths, and
+permissions and bounded retention. New log filenames begin with the local
+timestamp `yyyy-mm-dd_hh-mm-ss`. Logs may contain filenames, paths, and
 provider errors. **Review logs before sharing**; they are not automatically safe
 to publish.
 
@@ -92,9 +105,11 @@ credentials. Do not commit `rclone.conf`, saved definitions, logs, or history.
 
 ## Transfer definitions between devices
 
-There is no built-in import/export button. Mount, task, and Bisync definitions
-are stored in the selected data directory as `mounts.json`, `tasks.json`, and
-`bisyncs.json`. Stop active mounts and tasks, including Bisync tasks, then copy these files
+There is no built-in import/export button. Mount, task, Bisync, and pipeline
+definitions are stored in the selected data directory as `mounts.json`,
+`tasks.json`, `bisyncs.json`, and `pipelines.json`. Copy `task-order.json` too
+to preserve the shared Copy/Sync/Bisync order. Stop active mounts and tasks,
+including Bisync tasks and pipelines, then copy these files
 to the same directory on the other device. Do not copy `.state` unless run
 history and logs should be transferred too.
 

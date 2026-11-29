@@ -37,6 +37,7 @@ local function transferSummary(stats)
     if speed then summary = summary .. " · " .. bytes(speed) .. "/s" end
     local remaining = eta(stats.eta)
     if remaining then summary = summary .. " · ETA " .. remaining end
+    if stats.phase and stats.phase ~= "Transferring" then summary = summary .. " · " .. stats.phase end
     if stats.errors ~= nil then summary = summary .. " · " .. tostring(stats.errors) .. " errors" end
     return summary
 end
@@ -61,9 +62,9 @@ end
 
 local function render(data)
     if type(data) ~= "table" then
-        barWidget.setGlyph("cloud-off")
-        barWidget.setGlyphColor("#9aa4b2")
-        barWidget.setText("")
+        barWidget.render(ui.row({ gap = 4, align = "center" }, {
+            ui.glyph({ name = "cloud-off", size = 14, color = "#9aa4b2" }),
+        }))
         barWidget.setTooltip("Rclone status unavailable; check the local Rclone setup.")
         return
     end
@@ -113,14 +114,17 @@ local function render(data)
         table.insert(lines, "No active transfers.")
     end
 
-    local counts = {}
-    if mounted > 0 then table.insert(counts, string.format("%dM", mounted)) end
-    if running > 0 then table.insert(counts, string.format("%dT", running)) end
-    local color = running > 0 and "#52e08a" or mounted > 0 and "#4da6ff" or "#9aa4b2"
-    barWidget.setGlyph(running > 0 and "cloud-up" or "cloud")
-    barWidget.setGlyphColor(color)
-    barWidget.setColor((running > 0 or mounted > 0) and color or "")
-    barWidget.setText(table.concat(counts, " "))
+    local contents = {
+        ui.glyph({ name = running > 0 and "cloud-up" or "cloud", size = 14,
+            color = running > 0 and "#52e08a" or mounted > 0 and "#4da6ff" or "#9aa4b2" }),
+    }
+    if mounted > 0 then
+        table.insert(contents, ui.label({ text = string.format("%dM", mounted), color = "#4da6ff" }))
+    end
+    if running > 0 then
+        table.insert(contents, ui.label({ text = string.format("%dT", running), color = "#52e08a" }))
+    end
+    barWidget.render(ui.row({ gap = 4, align = "center" }, contents))
     if #lines == 0 then table.insert(lines, "No rclone mounts or tasks configured.") end
     barWidget.setTooltip(table.concat(lines, "\n") .. string.format("\n\n%d of %d mounts · %d of %d jobs running", mounted, totalMounts, running, totalTasks))
 end
