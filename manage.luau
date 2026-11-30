@@ -36,6 +36,49 @@ local function directionLabel(direction)
     return ({ upload = "Upload", download = "Download", remote = "Remote → Remote", ["local"] = "Local → Local" })[direction] or "Transfer"
 end
 
+local function commandArg(value, placeholder)
+    value = tostring(value or "")
+    if value == "" then return "<" .. placeholder .. ">" end
+    return "'" .. string.gsub(value, "'", "'\\''") .. "'"
+end
+
+local function formCommandPreview()
+    if not form then return "" end
+    local port = form.port and tostring(form.port) or "<allocated port>"
+    if form.kind == "mount" then
+        local cache = form.cache or { mode = "full", maxSize = "5G", maxAge = "24h", minFreeSpace = "10G" }
+        local args = { "rclone", "mount", commandArg(form.remote, "remote:path"), commandArg(form.path, "mountpoint"),
+            "--transfers", "8", "--checkers", "16", "--vfs-cache-mode", cache.mode or "full" }
+        if cache.maxSize and cache.maxSize ~= "off" then table.insert(args, "--vfs-cache-max-size"); table.insert(args, cache.maxSize) end
+        if cache.maxAge and cache.maxAge ~= "off" then table.insert(args, "--vfs-cache-max-age"); table.insert(args, cache.maxAge) end
+        if cache.minFreeSpace and cache.minFreeSpace ~= "off" then table.insert(args, "--vfs-cache-min-free-space"); table.insert(args, cache.minFreeSpace) end
+        if form.cacheDir then
+            table.insert(args, "--cache-dir"); table.insert(args, commandArg(form.cacheDir, "managed cache directory"))
+        elseif not form.id then
+            table.insert(args, "--cache-dir"); table.insert(args, "<managed cache directory>")
+        end
+        table.insert(args, "--rc"); table.insert(args, "--rc-addr"); table.insert(args, "127.0.0.1:" .. port)
+        return table.concat(args, " ")
+    elseif form.transferType == "bisync" then
+        return "rclone bisync " .. commandArg(form.path1, "path1") .. " " .. commandArg(form.path2, "path2") ..
+            " --transfers 8 --checkers 16 --stats 1s --stats-one-line --rc --rc-addr 127.0.0.1:" .. port ..
+            "\nResync adds --resync --resync-mode " .. tostring(form.resyncMode or "path1") .. "."
+    else
+        local targets = {}
+        for line in string.gmatch((form.destinations or "") .. "\n", "([^\n]*)\n") do
+            local trimmed = string.gsub(line, "^%s*(.-)%s*$", "%1")
+            if trimmed ~= "" then table.insert(targets, trimmed) end
+        end
+        local args = { "rclone", form.transferType == "sync" and "sync" or "copy",
+            commandArg(form.source, "source"), commandArg(targets[1], "destination"),
+            "--transfers", "8", "--checkers", "16", "--stats", "1s", "--stats-one-line",
+            "--rc", "--rc-addr", "127.0.0.1:" .. port }
+        local preview = table.concat(args, " ")
+        if #targets > 1 then preview ..= "\n(+ " .. (#targets - 1) .. " more destination(s), run sequentially)" end
+        return preview
+    end
+end
+
 local function formatBytes(value)
     local amount = tonumber(value)
     if not amount then return "—" end
@@ -237,7 +280,9 @@ local function beginForm(kind, item)
     notice = ""
     if kind == "mount" then
         form = { kind = kind, id = item and item.id, label = item and item.label or "",
-            remote = item and item.remote or "", path = item and item.path or "" }
+            remote = item and item.remote or "", path = item and item.path or "",
+            cache = item and (item.cache or { mode = "writes" }) or { mode = "full", maxSize = "5G", maxAge = "24h", minFreeSpace = "10G" },
+            cacheDir = item and item.cacheDir, port = item and item.port }
     elseif kind == "pipeline" then
         form = { kind = kind, id = item and item.id, name = item and item.name or "", steps = {},
             scheduleFrequency = item and item.schedule and item.schedule.frequency or "off",
@@ -258,7 +303,7 @@ local function beginForm(kind, item)
             source = kind == "bisync" and item and item.path1 or item and item.source or "",
             destinations = kind == "bisync" and item and item.path2 or table.concat(destinations, "\n"),
             path1 = path1, path2 = path2, resyncMode = item and item.resyncMode or "path1",
-            scheduleFrequency = schedule and schedule.frequency or "off",
+            port = item and item.port, scheduleFrequency = schedule and schedule.frequency or "off",
             scheduleTime = schedule and schedule.time or "09:00",
             scheduleWeekday = schedule and schedule.weekday or "monday" }
     end
@@ -508,8 +553,8 @@ function render()
             table.insert(list, ui.label({ text = form.id and "Edit mount" or "Add mount", fontWeight = "bold" }))
             table.insert(list, ui.label({ text = "Use remote:path and an existing empty local folder. Saving never starts a mount.", color = "on_surface_variant", maxLines = 2 }))
             table.insert(list, ui.input({ key = "mount-label", value = form.label, placeholder = "Display name", onChange = function(v) form.label = v end }))
-            table.insert(list, ui.input({ key = "mount-remote", value = form.remote, placeholder = "Remote path (e.g. drive:folder)", onChange = function(v) form.remote = v end }))
-            table.insert(list, ui.input({ key = "mount-path", value = form.path, placeholder = "Local mountpoint (absolute or ~/...)", onChange = function(v) form.path = v end }))
+            table.insert(list, ui.input({ key = "mount-remote", value = form.remote, placeholder = "Remote path (e.g. drive:folder)", onChange = function(v) form.remote = v; render() end }))
+            table.insert(list, ui.input({ key = "mount-path", value = form.path, placeholder = "Local mountpoint (absolute or ~/...)", onChange = function(v) form.path = v; render() end }))
         elseif form.kind == "pipeline" then
             table.insert(list, ui.label({ text = form.id and "Edit pipeline" or "Add pipeline", fontWeight = "bold" }))
             table.insert(list, ui.label({ text = "Run saved tasks in sequence. The pipeline stops at the first failed step.", color = "on_surface_variant", maxLines = 2 }))
@@ -591,8 +636,8 @@ function render()
             end
             if isBisync then
                 table.insert(list, ui.label({ text = "Both folders must exist and must not overlap. Resync before the next scheduled run to establish the baseline.", color = "on_surface_variant", maxLines = 3 }))
-                table.insert(list, ui.input({ key = "task-path1", value = form.path1, placeholder = "Path 1 (absolute local folder or remote:path)", onChange = function(v) form.path1 = v end }))
-                table.insert(list, ui.input({ key = "task-path2", value = form.path2, placeholder = "Path 2 (absolute local folder or remote:path)", onChange = function(v) form.path2 = v end }))
+                table.insert(list, ui.input({ key = "task-path1", value = form.path1, placeholder = "Path 1 (absolute local folder or remote:path)", onChange = function(v) form.path1 = v; render() end }))
+                table.insert(list, ui.input({ key = "task-path2", value = form.path2, placeholder = "Path 2 (absolute local folder or remote:path)", onChange = function(v) form.path2 = v; render() end }))
                 local modes = { "Path 1", "Path 2", "Newer", "Older", "Larger", "Smaller" }
                 local modeValues = { "path1", "path2", "newer", "older", "larger", "smaller" }
                 local modeIndex = 0
@@ -601,7 +646,7 @@ function render()
                 end
                 table.insert(list, ui.label({ text = "Resync conflict preference", color = "on_surface_variant" }))
                 table.insert(list, ui.select({ options = modes, selectedIndex = modeIndex,
-                    onChange = function(v) form.resyncMode = modeValues[tonumber(v) + 1] end }))
+                    onChange = function(v) form.resyncMode = modeValues[tonumber(v) + 1]; render() end }))
             else
                 table.insert(list, ui.label({ text = "Destinations run sequentially. Copy preserves destination-only files; Sync may delete them. Saving never starts a transfer.", color = "on_surface_variant", maxLines = 3 }))
                 local directionOptions = { "Local → Remote (Upload)", "Remote → Local (Download)", "Remote → Remote", "Local → Local" }
@@ -612,9 +657,9 @@ function render()
                 end
                 table.insert(list, ui.select({ options = directionOptions, selectedIndex = directionIndex,
                     onChange = function(v) form.direction = directionValues[tonumber(v) + 1] end }))
-                table.insert(list, ui.input({ key = "task-source", value = form.source, placeholder = "Source (local path or remote:path)", onChange = function(v) form.source = v end }))
+                table.insert(list, ui.input({ key = "task-source", value = form.source, placeholder = "Source (local path or remote:path)", onChange = function(v) form.source = v; render() end }))
                 table.insert(list, ui.label({ text = "Destinations · one per line", color = "on_surface_variant" }))
-                table.insert(list, ui.input({ key = "task-destinations", value = form.destinations, placeholder = "One local path or remote:path per line", multiline = true, height = 110, onChange = function(v) form.destinations = v end }))
+                table.insert(list, ui.input({ key = "task-destinations", value = form.destinations, placeholder = "One local path or remote:path per line", multiline = true, height = 110, onChange = function(v) form.destinations = v; render() end }))
             end
             table.insert(list, ui.select({ options = { "Automatic schedule · Off", "Daily", "Weekly" },
                 selectedIndex = form.scheduleFrequency == "daily" and 1 or form.scheduleFrequency == "weekly" and 2 or 0,
@@ -635,6 +680,15 @@ function render()
                         onChange = function(v) form.scheduleWeekday = string.lower(weekdays[tonumber(v) + 1]) end }))
                 end
             end
+        end
+        if form.kind == "mount" or form.kind == "task" then
+            table.insert(list, ui.button({ controlSize = "sm", text = "ⓘ", variant = "ghost",
+                tooltip = formCommandPreview() .. "\nClick to copy",
+                onClick = function()
+                    local copied = noctalia.copyToClipboard(formCommandPreview(), "text/plain")
+                    notice = copied and "Command copied to clipboard" or "Could not copy command to clipboard"
+                    render()
+                end }))
         end
         table.insert(list, ui.row({ gap = 8 }, {
             ui.button({ controlSize = "sm", text = "Save", glyph = "device-floppy", variant = "primary", enabled = not busy and (form.kind ~= "pipeline" or #form.steps > 0), onClick = "saveForm" }),
