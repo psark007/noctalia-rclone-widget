@@ -719,13 +719,19 @@ function render()
             end
         end
         if form.kind == "mount" or form.kind == "task" then
-            table.insert(list, ui.button({ controlSize = "sm", text = "ⓘ", variant = "ghost",
-                tooltip = formCommandPreview() .. "\nClick to copy",
-                onClick = function()
-                    local copied = noctalia.copyToClipboard(formCommandPreview(), "text/plain")
-                    notice = copied and "Command copied to clipboard" or "Could not copy command to clipboard"
-                    render()
-                end }))
+            table.insert(list, ui.row({ gap = 8, align = "center", justify = "space_between" }, {
+                ui.label({ text = "Command", fontSize = 11, color = "on_surface_variant" }),
+                ui.button({ controlSize = "sm", text = "Copy", glyph = "copy", variant = "ghost",
+                    tooltip = "Copy the rclone command to the clipboard",
+                    onClick = function()
+                        local copied = noctalia.copyToClipboard(formCommandPreview(), "text/plain")
+                        notice = copied and "Command copied to clipboard" or "Could not copy command to clipboard"
+                        render()
+                    end }),
+            }))
+            table.insert(list, ui.column({ fill = "surface_container", radius = 6, paddingV = 6, paddingH = 8 }, {
+                ui.label({ text = formCommandPreview(), fontFamily = "monospace", fontSize = 11, color = "on_surface_variant", maxLines = 3 }),
+            }))
         end
         table.insert(list, ui.row({ gap = 8 }, {
             ui.button({ controlSize = "sm", text = "Save", glyph = "device-floppy", variant = "primary", enabled = not busy and (form.kind ~= "pipeline" or #form.steps > 0), onClick = "saveForm" }),
